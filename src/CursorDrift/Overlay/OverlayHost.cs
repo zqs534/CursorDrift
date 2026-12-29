@@ -97,6 +97,36 @@ internal sealed class OverlayHost : IDisposable
     }
 }
 
+// Keep each monitor attached to the same two layers. A frame with only
+// unchanged sandbox geometry needs neither new drawings nor a bounds walk.
+internal sealed class OverlayDrawing
+{
+    private readonly SandboxPainter _sandbox = new();
+    private readonly DrawingGroup _foreground = new();
+    private Rect _bounds = Rect.Empty;
+    internal DrawingGroup Root { get; } = new();
+
+    internal OverlayDrawing()
+    {
+        Root.Children.Add(_sandbox.Drawing);
+        Root.Children.Add(_foreground);
+    }
+
+    internal Rect Update(EffectScene scene, double now)
+    {
+        bool changed = _sandbox.Update(scene.Sandbox);
+        if (scene.HasForeground)
+        {
+            using var dc = _foreground.Open();
+            EffectPainter.DrawForeground(dc, scene, now);
+        }
+        else if (_foreground.Children.Count != 0) _foreground.Children.Clear();
+        else if (!changed) return _bounds;
+
+        return _bounds = Root.Bounds;
+    }
+}
+
 internal sealed class OverlayRenderer : IDisposable
 {
     private readonly Func<MotionTrace?> _read;
@@ -108,7 +138,7 @@ internal sealed class OverlayRenderer : IDisposable
     private readonly Func<long>? _readTypePulseSequence;
     private readonly Func<SandboxView>? _readSandbox;
     private readonly List<OverlaySurface> _surfaces = new();
-    private readonly DrawingGroup _drawing = new();
+    private readonly OverlayDrawing _drawing = new();
     private readonly EffectScene _scene = new();
     private readonly Dispatcher _dispatcher = Dispatcher.CurrentDispatcher;
     private readonly HighResolutionTimer _timer = new();
@@ -161,7 +191,7 @@ internal sealed class OverlayRenderer : IDisposable
             try
             {
                 foreach (var screen in layout.Screens)
-                    _surfaces.Add(new OverlaySurface(screen, _drawing));
+                    _surfaces.Add(new OverlaySurface(screen, _drawing.Root));
             }
             catch
             {
@@ -203,8 +233,7 @@ internal sealed class OverlayRenderer : IDisposable
         _drawn = _scene.Visible;
 
         // Record once, then let each monitor clip to its own viewport.
-        using (var dc = _drawing.Open()) EffectPainter.Draw(dc, _scene, now);
-        Rect content = _drawing.Bounds;
+        Rect content = _drawing.Update(_scene, now);
         foreach (var surface in _surfaces) surface.Present(content);
     }
 

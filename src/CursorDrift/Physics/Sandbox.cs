@@ -16,6 +16,8 @@ internal readonly record struct SandboxPiece(SandboxTool Tool, int X, int Y, int
         Math.Abs((long)Y) <= 1000000 && Math.Abs((long)EndX) <= 1000000 && Math.Abs((long)EndY) <= 1000000 &&
         Vector2.DistanceSquared(new(X, Y), new(EndX, EndY)) >= 12 * 12;
 
+    internal float Rotation(double seconds) => (float)((seconds - PlacedAt) * Spin % Math.Tau);
+
     internal WindowRect Shape(double seconds)
     {
         var d = new Vector2(EndX - X, EndY - Y);
@@ -23,7 +25,7 @@ internal readonly record struct SandboxPiece(SandboxTool Tool, int X, int Y, int
         if (Tool is SandboxTool.Bumper or SandboxTool.Spinner)
         {
             int radius = Math.Clamp((int)d.Length(), 18, 240);
-            if (Tool == SandboxTool.Spinner) angle += (float)((seconds - PlacedAt) * Spin % Math.Tau);
+            if (Tool == SandboxTool.Spinner) angle += Rotation(seconds);
             return new(X - radius, Y - radius, X + radius, Y + radius, Tool: Tool, Angle: angle);
         }
         int left = Math.Min(X, EndX), right = Math.Max(X, EndX);

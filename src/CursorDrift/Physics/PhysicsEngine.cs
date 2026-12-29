@@ -54,7 +54,7 @@ internal sealed class PhysicsEngine(
 {
     // Replacing a session also discards its pending deltas, velocity and output.
     // Only the physics thread touches Mode after the initial publication.
-    private sealed class Session(ModeKind kind, MonitorBounds bounds, Vector2 position)
+    private sealed class Session(PhysicsEngine engine, ModeKind kind, MonitorBounds bounds, Vector2 position)
     {
         internal readonly MonitorBounds Bounds = bounds;
         internal readonly MouseDelta Input = new();
@@ -64,6 +64,59 @@ internal sealed class PhysicsEngine(
         internal long SeenPulse;
         internal TypePulseCadence Cadence;
         internal volatile PhysicsFrame? Latest;
+
+        // Mode.Step delivers impacts synchronously on the physics thread. Keep
+        // its callback and scratch state here instead of capturing every tick.
+        private Action<WallImpact>? _impactHandler;
+        private WindowRect[] _obstacles = [];
+        private PortalState _portals;
+        private double _stepTime;
+        private Vector2 _segmentStart, _incoming;
+        private PortalTransitResult? _transit;
+
+        internal PortalTransitResult? Step(Vector2 input, PhysicsSettings settings, double time,
+            WindowRect[] obstacles, GravityWell[] wells, in PortalState portals)
+        {
+            _obstacles = obstacles;
+            _portals = portals;
+            _stepTime = time;
+            _segmentStart = Mode.Position;
+            _transit = null;
+            Trace.BeginStep(time);
+            Mode.Step(input, (float)FixedStepClock.Step, settings, Bounds,
+                _impactHandler ??= HandleImpact, obstacles, wells);
+            CheckSegment(Mode.Position, Mode.Velocity);
+            if (_transit is { } hop)
+            {
+                Mode.Teleport(hop.ExitPosition, hop.ExitVelocity);
+                Trace.OnTeleport(hop.EntryContact, hop.ExitPosition, hop.EntryKind,
+                    _incoming, hop.ExitVelocity, Mode.Anchor);
+                engine._onPortal?.Invoke(new PortalEvent(time, hop.EntryContact, hop.ExitPosition,
+                    hop.EntryKind, hop.ExitVelocity.Length()));
+            }
+            else Trace.FinishStep(Mode);
+            return _transit;
+        }
+
+        // A reflection starts a new segment. Once a leg crosses a portal,
+        // discard any later impacts computed for the abandoned path.
+        private void CheckSegment(Vector2 end, Vector2 velocity)
+        {
+            if (!_portals.IsPairActive || _transit.HasValue) return;
+            if (!PortalTransit.TryTeleport(_segmentStart, end, velocity, _portals, Bounds, _stepTime,
+                ref engine._lastPortalTime, out var hop, _obstacles)) return;
+            _incoming = velocity;
+            _transit = hop;
+        }
+
+        private void HandleImpact(WallImpact hit)
+        {
+            CheckSegment(hit.Position, hit.Incoming);
+            if (_transit.HasValue) return;
+            _segmentStart = hit.Position;
+            Trace.OnImpact(hit);
+            engine._onImpact?.Invoke(hit);
+        }
 
         private static IPhysicsMode CreateMode(ModeKind kind, Vector2 position)
         {
@@ -80,6 +133,9 @@ internal sealed class PhysicsEngine(
     }
 
     private const float SettingsBlendRate = 8f;
+    private static readonly float BlendAlpha = 1f - MathF.Exp(-SettingsBlendRate * (float)FixedStepClock.Step);
+    private readonly Action<WallImpact>? _onImpact = onImpact;
+    private readonly Action<PortalEvent>? _onPortal = onPortal;
     private readonly object _stateGate = new();
     private volatile Session? _session;
     private volatile bool _stopped;
@@ -98,6 +154,10 @@ internal sealed class PhysicsEngine(
     internal readonly ManualResetEvent Ready = new(false);
     internal volatile bool OrbitalsEnabled;
     internal volatile SandboxBoard Sandbox = SandboxBoard.Empty;
+    // Physics-thread only. Board edits publish a new pieces array, even for
+    // replacements that leave the obstacle count unchanged.
+    private SandboxPiece[] _cachedPieces = [];
+    private readonly List<(int Index, WindowRect Initial)> _spinners = [];
     private WindowRect[] _merged = [];
     private double _sandboxSeconds;
     internal double SandboxSeconds => Volatile.Read(ref _sandboxSeconds);
@@ -205,7 +265,7 @@ internal sealed class PhysicsEngine(
         if (_stopped) return;
         position = bounds.Clamp(position);
         _lastOutput = Pixels(position);
-        _session = new Session(kind, bounds, position) { SeenPulse = TypePulseSequence };
+        _session = new Session(this, kind, bounds, position) { SeenPulse = TypePulseSequence };
     }
 
     internal void AddInput(int x, int y) => _session?.Input.Add(x, y);
@@ -247,7 +307,18 @@ internal sealed class PhysicsEngine(
         if (pieces.Length != 0)
         {
             int length = pieces.Length + windows.Length;
-            if (_merged.Length != length) _merged = new WindowRect[length];
+            if (_cachedPieces != pieces || _merged.Length != length)
+            {
+                if (_merged.Length != length) _merged = new WindowRect[length];
+                _cachedPieces = pieces;
+                _spinners.Clear();
+                for (int j = 0; j < pieces.Length; j++)
+                {
+                    var piece = pieces[j];
+                    _merged[j] = piece.Shape(piece.PlacedAt);
+                    if (piece.Tool == SandboxTool.Spinner) _spinners.Add((j, _merged[j]));
+                }
+            }
             windows.CopyTo(_merged, pieces.Length);
             obstacles = _merged;
         }
@@ -265,29 +336,6 @@ internal sealed class PhysicsEngine(
             newPulses = 0;
         }
 
-        // A reflected path is a polyline. Test each leg with its incoming velocity
-        // and discard any later impacts computed for the abandoned path.
-        Vector2 segmentStart = default, incoming = default;
-        double stepTime = 0;
-        bool crossed = false;
-        PortalTransitResult transit = default;
-        bool Cross(Vector2 end, Vector2 velocity)
-        {
-            if (!portals.IsPairActive || !PortalTransit.TryTeleport(segmentStart, end, velocity,
-                portals, session.Bounds, stepTime, ref _lastPortalTime, out transit, obstacles))
-                return false;
-            incoming = velocity;
-            crossed = true;
-            return true;
-        }
-        Action<WallImpact> impactHandler = hit =>
-        {
-            if (crossed || Cross(hit.Position, hit.Incoming)) return;
-            segmentStart = hit.Position;
-            session.Trace.OnImpact(hit);
-            onImpact?.Invoke(hit);
-        };
-        float blendAlpha = 1f - MathF.Exp(-SettingsBlendRate * (float)FixedStepClock.Step);
         for (int i = 0; i < steps; i++)
         {
             if (_stopped || _session != session) return;
@@ -296,16 +344,16 @@ internal sealed class PhysicsEngine(
             {
                 if (!_currentSettings.NearlyEquals(_targetSettings))
                 {
-                    var blended = PhysicsSettings.Lerp(_currentSettings, _targetSettings, blendAlpha);
+                    var blended = PhysicsSettings.Lerp(_currentSettings, _targetSettings, BlendAlpha);
                     _currentSettings = blended.NearlyEquals(_targetSettings) ? _targetSettings : blended;
                 }
                 settings = _currentSettings;
             }
-            stepTime = now - (steps - 1 - i) * FixedStepClock.Step;
+            double stepTime = now - (steps - 1 - i) * FixedStepClock.Step;
             if (pieces.Length > 0)
             {
-                for (int j = 0; j < pieces.Length; j++)
-                    obstacles[j] = pieces[j].Shape(_sandboxSeconds);
+                foreach (var (j, initial) in _spinners)
+                    obstacles[j] = initial with { Angle = initial.Angle + pieces[j].Rotation(_sandboxSeconds) };
                 Volatile.Write(ref _sandboxSeconds, _sandboxSeconds + FixedStepClock.Step);
             }
             if (typePulseEnabled)
@@ -318,28 +366,12 @@ internal sealed class PhysicsEngine(
                     if (nudge != Vector2.Zero) mode.ApplyImpulse(nudge);
                 }
             }
-            segmentStart = mode.Position;
-            crossed = false;
-            session.Trace.BeginStep(stepTime);
-            mode.Step(input, (float)FixedStepClock.Step, settings, session.Bounds,
-                impactHandler, obstacles, wells);
-            if (crossed || Cross(mode.Position, mode.Velocity))
-            {
-                mode.Teleport(transit.ExitPosition, transit.ExitVelocity);
-                session.Trace.OnTeleport(transit.EntryContact, transit.ExitPosition, transit.EntryKind,
-                    incoming, transit.ExitVelocity, mode.Anchor);
-                onPortal?.Invoke(new PortalEvent(stepTime, transit.EntryContact, transit.ExitPosition,
-                    transit.EntryKind, transit.ExitVelocity.Length()));
-            }
-            else
-            {
-                session.Trace.FinishStep(mode);
-            }
+            var transit = session.Step(input, settings, stepTime, obstacles, wells, portals);
             if (OrbitalsEnabled)
             {
                 session.Followers ??= new Orbitals();
                 session.Trace.Satellites = session.Followers.Step(mode.Position, session.Bounds,
-                    obstacles, wells, crossed ? transit : null);
+                    obstacles, wells, transit);
             }
             else if (session.Followers is not null)
             {

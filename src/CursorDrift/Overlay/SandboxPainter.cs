@@ -6,7 +6,7 @@ using CursorDrift.Physics;
 
 namespace CursorDrift.Overlay;
 
-internal static class SandboxPainter
+internal sealed class SandboxPainter
 {
     private sealed class Finish
     {
@@ -32,12 +32,47 @@ internal static class SandboxPainter
     private static readonly Finish[] Finishes = [new(0x59dfff), new(0xffaa48), new(0xb8ee74),
         new(0xff658e), new(0xbb91ff), new(0x40e8b0), new(0xffda72)];
 
-    internal static void Draw(DrawingContext dc, SandboxView view)
+    private SandboxPiece[] _pieces = [];
+    private readonly List<(SandboxPiece Piece, float Heading, RotateTransform Rotation)> _spinners = [];
+    private double _seconds;
+    internal DrawingGroup Drawing { get; } = new();
+
+    // Retain the placed pieces in edit order. Only the transforms move, so
+    // a spinning paddle can still sit between two overlapping static pieces.
+    internal bool Update(SandboxView view)
     {
-        if (view.Board is not { Enabled: true } board) return;
-        foreach (var piece in board.Pieces)
-            DrawPiece(dc, piece.Shape(view.Seconds));
-        if (board.Start is not { } start) return;
+        SandboxPiece[] pieces = view.Board is { Enabled: true } board ? board.Pieces : [];
+        if (pieces != _pieces)
+        {
+            _pieces = pieces;
+            _spinners.Clear();
+            using var dc = Drawing.Open();
+            foreach (var piece in pieces)
+            {
+                var area = piece.Shape(piece.PlacedAt);
+                if (piece.Tool != SandboxTool.Spinner)
+                {
+                    DrawPiece(dc, area);
+                    continue;
+                }
+                var rotation = new RotateTransform(0, piece.X, piece.Y);
+                _spinners.Add((piece, area.Angle, rotation));
+                dc.PushTransform(rotation);
+                DrawPiece(dc, area with { Angle = 0 });
+                dc.Pop();
+            }
+        }
+        else if (_spinners.Count == 0 || _seconds == view.Seconds) return false;
+
+        _seconds = view.Seconds;
+        foreach (var (piece, heading, rotation) in _spinners)
+            rotation.Angle = (heading + piece.Rotation(_seconds)) * (180.0 / Math.PI);
+        return true;
+    }
+
+    internal static void DrawDraft(DrawingContext dc, SandboxView view)
+    {
+        if (view.Board is not { Enabled: true, Start: { } start } board) return;
         var draft = board.Draft(view.Cursor);
         var pen = Finishes[(int)board.Tool].Rim;
         dc.PushOpacity(0.65);
@@ -50,7 +85,7 @@ internal static class SandboxPainter
 
     private static Point At(Vector2 p) => new(p.X, p.Y);
 
-    private static void DrawPiece(DrawingContext dc, WindowRect area)
+    internal static void DrawPiece(DrawingContext dc, WindowRect area)
     {
         var f = Finishes[(int)area.Tool!.Value];
         var c = area.Center;

@@ -1,5 +1,6 @@
 using System.Numerics;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using CursorDrift.Core;
 using CursorDrift.Overlay;
 using CursorDrift.Physics;
@@ -14,6 +15,8 @@ internal static class PlaygroundTests
     {
         OrbitAndTransit();
         SandboxEditing();
+        RetainedDrawing();
+        ObstacleUpdates();
         SweepSurfaces();
         FieldsAndPortals();
         PlaygroundStress();
@@ -45,6 +48,90 @@ internal static class PlaygroundTests
         Check.True(board.Pieces.Length == SandboxBoard.Limit && copy.Pieces.Length == 7,
             "Placement stays bounded and leaves earlier snapshots alone");
         Check.True(board.Undo().Pieces.Length == SandboxBoard.Limit - 1, "Undo works at capacity");
+    }
+
+    private static void RetainedDrawing()
+    {
+        var scene = new EffectScene();
+        var drawing = new OverlayDrawing();
+        var wall = new SandboxPiece(SandboxTool.Wall, 30, 40, 130, 80);
+        var board = new SandboxBoard([wall]);
+        int changes = 0;
+        drawing.Root.Changed += (_, _) => changes++;
+
+        System.Windows.Rect Update(SandboxBoard layout, double time, Vector2 cursor = default)
+        {
+            scene.Update(null, time, sandbox: new(layout, cursor, time));
+            return drawing.Update(scene, time);
+        }
+
+        var original = Update(board, 0);
+        changes = 0;
+        Check.True(!original.IsEmpty && Update(board, 1) == original && changes == 0,
+            "Advancing time alone leaves static drawings untouched");
+        var draft = board.Place(new(150, 90));
+        Check.True(Update(draft, 1, new(220, 100)).Right > 220 &&
+            Update(draft, 1, new(260, 100)).Right > 260 && Update(draft.Undo(), 1) == original,
+            "A paused draft follows the pointer and cancellation clears only the foreground");
+        Check.True(Update(board with { Enabled = false }, 2).IsEmpty && !scene.Visible &&
+            Update(board, 2) == original, "Disable and re-enable the same pieces without stale pixels");
+
+        var blade = new SandboxPiece(SandboxTool.Spinner, 100, 80, 170, 80) { PlacedAt = 2 };
+        var spinning = new SandboxBoard([blade]);
+        var horizontal = Update(spinning, 2);
+        changes = 0;
+        Check.True(horizontal.Width > horizontal.Height && Update(spinning, 2) == horizontal && changes == 0,
+            "Replacing a wall with a paused paddle keeps its initial angle");
+        var vertical = Update(spinning, 2 + Math.PI / (2 * SandboxPiece.Spin));
+        Check.True(vertical.Height > vertical.Width && changes > 0, "The retained paddle rotates on resume");
+
+        static int[] Pixels(Drawing group)
+        {
+            var visual = new DrawingVisual();
+            using (var dc = visual.RenderOpen()) dc.DrawDrawing(group);
+            var image = new RenderTargetBitmap(200, 160, 96, 96, PixelFormats.Pbgra32);
+            image.Render(visual);
+            var pixels = new int[200 * 160];
+            image.CopyPixels(pixels, 200 * 4, 0);
+            return pixels;
+        }
+        var layered = new SandboxBoard([wall, blade, new(SandboxTool.Slow, 80, 60, 150, 110)]);
+        Update(layered, 2);
+        var reference = new DrawingGroup();
+        using (var dc = reference.Open()) EffectPainter.Draw(dc, scene, 2);
+        Check.True(Pixels(drawing.Root).SequenceEqual(Pixels(reference)),
+            "Overlapping pieces retain placement order around a spinner");
+        Check.True(Update(SandboxBoard.Empty, 3).IsEmpty, "Clearing the last piece clears the overlay");
+    }
+
+    private static void ObstacleUpdates()
+    {
+        WindowRect[] windows = [];
+        var engine = new PhysicsEngine(() => { }, readObstacles: () => windows);
+        var near = new SandboxBoard([new(SandboxTool.Wall, 20, 0, 40, 100)]);
+        var far = new SandboxBoard([new(SandboxTool.Wall, 200, 0, 220, 100)]);
+        float Throw(SandboxBoard board)
+        {
+            engine.Sandbox = board;
+            engine.Activate(ModeKind.IceDrift, Box, new(0, 50));
+            engine.AddInput(800, 0);
+            engine.Advance(1);
+            return engine.Latest!.Velocity.X;
+        }
+        Check.True(Throw(near) < 0 && Throw(far) > 0,
+            "Same-size board replacements invalidate cached obstacles");
+        windows = [new(20, 0, 40, 100)];
+        Check.True(Throw(far) < 0, "New desktop windows join the cached board");
+        windows = [new(250, 0, 270, 100)];
+        Check.True(Throw(far) > 0 && Throw(near) < 0, "Moved windows refresh independently of pieces");
+        Check.True(Throw(near with { Enabled = false }) > 0 && Throw(near) < 0,
+            "Toggling the board suspends and restores collisions");
+
+        var blade = new SandboxPiece(SandboxTool.Spinner, 0, 0, 100, 0) { PlacedAt = engine.SandboxSeconds };
+        engine.Sandbox = new([blade]);
+        engine.Activate(ModeKind.IceDrift, Box, new(90, 16));
+        engine.Advance(6);
+        Check.True(engine.Latest!.Velocity.Y > 0, "Paddle advances during each catch-up substep");
     }
 
     private static void SweepSurfaces()

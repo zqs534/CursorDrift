@@ -77,7 +77,15 @@ internal static class EffectPainter
 
     internal static void Draw(DrawingContext dc, EffectScene scene, double now)
     {
-        SandboxPainter.Draw(dc, scene.Sandbox);
+        if (scene.Sandbox.Board is { Enabled: true } board)
+            foreach (var piece in board.Pieces)
+                SandboxPainter.DrawPiece(dc, piece.Shape(scene.Sandbox.Seconds));
+        DrawForeground(dc, scene, now);
+    }
+
+    internal static void DrawForeground(DrawingContext dc, EffectScene scene, double now)
+    {
+        SandboxPainter.DrawDraft(dc, scene.Sandbox);
         foreach (ref readonly GlassCrack crack in scene.GlassCracks)
             DrawGlassCrack(dc, crack, now);
         foreach (ref readonly GravityWell well in scene.Wells)

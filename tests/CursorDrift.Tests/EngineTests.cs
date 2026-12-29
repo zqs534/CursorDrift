@@ -14,6 +14,8 @@ internal static class EngineTests
         ClockAccumulatesAndClamps();
         MousePairsAreAtomic();
         SessionsDiscardStaleWork();
+        IdleAndPausedAllocations();
+        PortalThenImpactInOneBatch();
         TimerRunsAndStops();
     }
 
@@ -132,6 +134,57 @@ internal static class EngineTests
         {
             engine.RequestStop();
         }
+    }
+
+    private static void IdleAndPausedAllocations()
+    {
+        static long Measure(PhysicsEngine engine)
+        {
+            for (int i = 0; i < 256; i++) engine.Advance(1);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 4096; i++) engine.Advance(1);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        var engine = new PhysicsEngine(() => { });
+        using var stop = engine.StopSignal;
+        using var ready = engine.Ready;
+        engine.Activate(ModeKind.IceDrift, Bounds, Origin);
+        Check.True(Measure(engine) == 0, "Idle physics reuses the impact callback and frame");
+        engine.CyclePortal(new(100, 200));
+        engine.CyclePortal(new(500, 200));
+        engine.Sandbox = new([new(SandboxTool.Wall, 100, 50, 300, 90)]);
+        Check.True(Measure(engine) == 0, "Idle portal and sandbox checks allocate nothing");
+        engine.Pause();
+        Check.True(Measure(engine) == 0, "Paused ticks allocate nothing");
+    }
+
+    private static void PortalThenImpactInOneBatch()
+    {
+        var impacts = new List<WallImpact>();
+        var hops = new List<PortalEvent>();
+        WindowRect[] windows = [new(50, 200, 75, 400)];
+        var engine = new PhysicsEngine(() => { }, impacts.Add, () => windows, hops.Add);
+        using var stop = engine.StopSignal;
+        using var ready = engine.Ready;
+        engine.SetTargetSettings(new(0, 1, 220), immediate: true);
+        engine.Activate(ModeKind.IceDrift, Bounds, new(1169, 300));
+        engine.CyclePortal(new(1199, 300), 0, 24);
+        engine.CyclePortal(new(0, 300), 0);
+        engine.AddInput(1800, 0);
+        engine.Advance(2, 10);
+
+        Check.True(hops is [{ EntryKind: PortalKind.Blue, ExitPosition.X: 28 }] &&
+            hops[0].Time == 10 - FixedStepClock.Step, "First substep crosses before the screen edge");
+        Check.True(impacts is [{ Position.X: 50, Incoming.X: > 0 }] && engine.Latest!.Velocity.X < 0,
+            "The abandoned impact is suppressed, but the next substep rebounds normally");
+        int teleports = 0, rebounds = 0;
+        while (engine.Trace!.TryRead(out var sample))
+        {
+            if (sample.IsTeleport) teleports++;
+            if (sample.HasWindowEdge && sample.Time == 10) rebounds++;
+        }
+        Check.True(teleports == 1 && rebounds == 1, "Trace and callbacks agree across substeps");
     }
 
     private static void TimerRunsAndStops()

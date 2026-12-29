@@ -49,13 +49,15 @@ internal static class WindowCollider
 
         for (int bounce = 0; bounce < MaxBounces; bounce++)
         {
-            bool hasObs = TryFindEarliestObstacleHit(obstacles, position, displacement, velocity, timeLeft, out var bestHit);
+            bool hasObs = TryFindEarliestObstacleHit(obstacles, position, displacement, velocity, timeLeft,
+                out var bestHit, out bool mayCrossField);
             bool hasWall = bounds.TryFirstWallHit(position, displacement,
                 out float tWall, out Vector2 wallPos, out bool wallX, out bool wallY);
 
             bool wallFirst = hasWall && (!hasObs || tWall < bestHit.T);
             float fraction = wallFirst ? tWall : hasObs ? bestHit.T : 1;
-            SandboxPiece.ApplyFields(obstacles, position, displacement * fraction, timeLeft * fraction, ref velocity);
+            if (mayCrossField)
+                SandboxPiece.ApplyFields(obstacles, position, displacement * fraction, timeLeft * fraction, ref velocity);
             if (!hasObs && !hasWall)
                 return bounds.Clamp(position + displacement);
 
@@ -165,14 +167,31 @@ internal static class WindowCollider
         Vector2 displacement,
         Vector2 velocity,
         float timeLeft,
-        out ObstacleHit bestHit)
+        out ObstacleHit bestHit,
+        out bool mayCrossField)
     {
         bool found = false;
         bestHit = default;
+        mayCrossField = false;
+        var end = position + displacement;
+        // Keep a pixel of slack so rounding the endpoint cannot reject a
+        // boundary contact that the time-of-impact calculation accepts.
+        var min = Vector2.Min(position, end) - Vector2.One;
+        var max = Vector2.Max(position, end) + Vector2.One;
 
         foreach (ref readonly var obs in obstacles)
         {
-            if (obs.IsEmpty || obs.IsField) continue;
+            // Bound this leg only. A paddle can rotate into the path even if
+            // both endpoints miss its box, so keep its relative-motion sweep.
+            if (obs.Tool != SandboxTool.Spinner &&
+                (max.X < obs.Left || min.X > obs.Right || max.Y < obs.Top || min.Y > obs.Bottom))
+                continue;
+            if (obs.IsEmpty) continue;
+            if (obs.IsField)
+            {
+                mayCrossField = true;
+                continue;
+            }
             if (obs.Tool is SandboxTool.Bumper or SandboxTool.Spinner)
             {
                 if (TrySpecial(obs, position, displacement, velocity, timeLeft, out var special) &&
@@ -314,7 +333,7 @@ internal static class WindowCollider
         const int half = (int)SandboxPiece.HalfThickness;
         ReadOnlySpan<WindowRect> paddle = [new(-radius, -half, radius, half)];
         if (!TryFindEarliestObstacleHit(paddle, Local(r), Local(d - surface * dt),
-            Local(velocity - surface), dt, out var local)) return false;
+            Local(velocity - surface), dt, out var local, out _)) return false;
         var outward = World(local.Normal);
         hit = new(local.T, p + d * local.T + outward * 0.02f, outward, false, false,
             obs.Center + World(local.EdgeStart), obs.Center + World(local.EdgeEnd),

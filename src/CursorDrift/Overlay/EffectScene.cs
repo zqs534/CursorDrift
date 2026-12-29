@@ -79,7 +79,8 @@ internal sealed class EffectScene
     internal Vector2? Anchor { get; private set; }
     internal OrbitalFrame? Satellites { get; private set; }
     internal SandboxView Sandbox { get; private set; }
-    internal bool Visible => Sandbox.Board is { Pieces.Length: > 0 } or { Start: not null } ||
+    internal bool Visible => Sandbox.Board is { Enabled: true, Pieces.Length: > 0 } || HasForeground;
+    internal bool HasForeground => Sandbox.Board is { Enabled: true, Start: not null } ||
         Satellites is not null || _segments != 0 || _particles != 0 || _edgeCount != 0 || _wells.Length != 0 ||
         _portals.Count != 0 || _portalRippleCount != 0 ||
         (_glassCrackEnabled && _crackCount != 0) ||

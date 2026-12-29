@@ -15,6 +15,7 @@ internal static class WindowColliderTests
     {
         ExternalReboundAllFaces();
         CornerAndGrazing();
+        SweptBoundsAndReflectedFields();
         InsideWindowPassthroughAndAntiStuck();
         FilterRules();
         FloorSupportAndPinballEdgeOverlay();
@@ -96,6 +97,23 @@ internal static class WindowColliderTests
         v = new Vector2(-30, 0);
         p = WindowCollider.Move(Box, obs, new(200, 250), new(-30, 0), ref v, 1f, hits.Add);
         Check.True(hits.Count == 0 && p == new Vector2(170, 250), "Departing from window boundary");
+    }
+
+    private static void SweptBoundsAndReflectedFields()
+    {
+        var strip = new WindowRect(760, 80, 772, 120, Tool: SandboxTool.Slow);
+        var velocity = new Vector2(7200, 0);
+        WindowCollider.Move(Box, [strip], new(790, 100), new(60, 0), ref velocity, 1);
+        Check.Near(-7200 * MathF.Exp(-10f / 600), velocity.X, 0.01f,
+            "The reflected leg can pass through a field behind the starting point");
+
+        // Across x=0 the endpoint rounds just short of the face, but the
+        // precise sweep's (face - start) / displacement still rounds to 1.
+        var wide = new MonitorBounds(new MonitorRect(-800, 0, 800, 600));
+        velocity = new(7200, 0);
+        var end = WindowCollider.Move(wide, [new(31, 80, 90, 120)],
+            new(MathF.BitDecrement(-29f), 100), new(60, 0), ref velocity, 1);
+        Check.True(end.X == 31 && velocity.X < 0, "Rounding at a step endpoint preserves contact");
     }
 
     private static void InsideWindowPassthroughAndAntiStuck()
